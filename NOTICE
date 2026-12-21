@@ -1,0 +1,10 @@
+device-only-vram.patch modifies cuda/backend.c from GeekAudio/Hackintosh-cuda
+at ab78d40266c9f8a8648a8ea0a1130d64dc78bedb.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+See licenses/Hackintosh-cuda.txt for PolyForm Noncommercial 1.0.0.
+
+The optional Mac port adapts satellitedown/qwengine at
+b28876c5114f09034f283ceb08b3c7021b4b717d. The changes use a GGUF frontend,
+libllama model adapter, NVRTC kernel extraction and CUDA driver launches.
+See licenses/Qwengine.txt and licenses/Qwengine-NOTICE.txt.
+Upstream code, toolchains, model weights and drivers are separate dependencies.
