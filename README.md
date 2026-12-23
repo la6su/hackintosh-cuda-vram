@@ -2,7 +2,9 @@
 
 Experimental patch for a 16 GiB RTX 4060 Ti with an 8 GiB BAR1 aperture. The readback test verified 15 GiB across simultaneous allocations. **A long inference run ended in a system restart.** See [results and limitations](RESULTS.md) before running any GPU tests.
 
-[**Qwen 9B на RTX 4060 Ti · профиль 32К и патчи для Ada**](q9-ada/README.md) — до первого токена 27,242 с на Intel Mac и 17,515 с на Ubuntu. Внутри замеры 8К и 32К, проверка логитов и откат.
+[**Flash Attention 256 на NVK · Qwen 9B, RTX 4060 Ti**](q9-fa/README.md) — на 32К время до первого токена на Intel Mac сократилось с 27,24 до 16,01 с. Ubuntu с FA показала 11,75 с. [Сборка, тесты и откат](q9-fa/BUILD.md).
+
+[Предыдущая серия с выключенным FA](q9-ada/README.md) описывает базовую сборку MMQ и оптимизацию проекций для Ada.
 
 ## Что удалось проверить
 

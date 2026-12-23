@@ -15,3 +15,6 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 q9-ada/sampler.patch, prepare.py and mmq.patch adapt ggml-org/llama.cpp
 b12921, including ggml CUDA kernels. See licenses/llama.cpp.txt.
+
+q9-fa/backend.patch and q9-fa/fa.inc adapt the ggml backend interface
+from ggml-org/llama.cpp b12921. See licenses/llama.cpp.txt.

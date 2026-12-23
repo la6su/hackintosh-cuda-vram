@@ -41,3 +41,12 @@
 !/q9-ada/sampler.patch
 !/q9-ada/base.patch
 !/q9-ada/mmq.patch
+!/q9-fa/
+!/q9-fa/README.md
+!/q9-fa/BUILD.md
+!/q9-fa/fa.cu
+!/q9-fa/fa.inc
+!/q9-fa/backend.patch
+!/q9-fa/micro.cpp
+!/q9-fa/check.py
+!/q9-fa/results.json

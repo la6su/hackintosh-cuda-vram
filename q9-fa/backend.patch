@@ -1,0 +1,31 @@
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -378,11 +378,13 @@
+     return backend->iface.get_name(backend);
+ }
+
++#include "fa.inc"
+ void ggml_backend_free(ggml_backend_t backend) {
+     if (backend == NULL) {
+         return;
+     }
+
++    qfa::close(backend);
+     backend->iface.free(backend);
+ }
+
+@@ -815,6 +817,7 @@
+
+ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     GGML_ASSERT(backend);
++    if(qfa::enabled() && qfa::gpu(backend->device))return qfa::graph(backend,cgraph);
+     return backend->iface.graph_compute(backend, cgraph);
+ }
+
+@@ -1041,5 +1044,6 @@
+
+ bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
+     GGML_ASSERT(device);
++    if(qfa::enabled() && qfa::gpu(device) && op->op==GGML_OP_FLASH_ATTN_EXT){if(!qfa::shape(op)){qfa::describe(op); GGML_ABORT("QFA shape");}return true;}
+     return device->iface.supports_op(device, op);
+ }
