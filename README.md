@@ -2,6 +2,8 @@
 
 Experimental patch for a 16 GiB RTX 4060 Ti with an 8 GiB BAR1 aperture. The readback test verified 15 GiB across simultaneous allocations. **A long inference run ended in a system restart.** See [results and limitations](RESULTS.md) before running any GPU tests.
 
+[**Qwen 9B на RTX 4060 Ti · профиль 32К и патчи для Ada**](q9-ada/README.md) — до первого токена 27,242 с на Intel Mac и 17,515 с на Ubuntu. Внутри замеры 8К и 32К, проверка логитов и откат.
+
 ## Что удалось проверить
 
 На Hackintosh с Intel и macOS 26, NullMoth 3.4.1 и Hackintosh-cuda v0.2.9 штатное выделение памяти для Qwen3-14B Q6_K останавливалось на `vkMapMemory`. После [патча](device-only-vram.patch) llama.cpp разместил на CUDA все слои модели (41/41) при контексте 16 384. Для короткого запроса получилось около 21 ток/с. Изменений EFI и системных библиотек не требовалось.

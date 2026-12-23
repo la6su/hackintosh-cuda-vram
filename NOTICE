@@ -8,3 +8,10 @@ b28876c5114f09034f283ceb08b3c7021b4b717d. The changes use a GGUF frontend,
 libllama model adapter, NVRTC kernel extraction and CUDA driver launches.
 See licenses/Qwengine.txt and licenses/Qwengine-NOTICE.txt.
 Upstream code, toolchains, model weights and drivers are separate dependencies.
+
+q9-ada/base.patch, driver.patch and attention.patch modify the above
+Hackintosh-cuda revision. See licenses/Hackintosh-cuda.txt.
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+
+q9-ada/sampler.patch, prepare.py and mmq.patch adapt ggml-org/llama.cpp
+b12921, including ggml CUDA kernels. See licenses/llama.cpp.txt.

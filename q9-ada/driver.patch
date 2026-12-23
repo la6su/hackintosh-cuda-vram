@@ -1,0 +1,77 @@
+--- a/backend.c
++++ b/backend.c
+@@ -193,6 +193,7 @@
+     VkCuFunctionNVX handle;
+     VkCuModuleNVX r_module;
+     VkCuFunctionNVX r_fused;
++    unsigned mmq_mode;
+     bool is_quant;
+     unsigned qkind;
+     char *name;
+@@ -4181,6 +4182,42 @@
+     if(c->vk.CreateCuFunctionNVX(c->device,&fi,NULL,&fn)==VK_SUCCESS)f->r_fused=fn;
+ }
+
++
++#include "mmqblob.inc"
++static void mmq_prepare(CudaVkFunction *f) {
++    unsigned which=!strcmp(f->name,"_ZL9mul_mat_qIL9ggml_type14ELi64ELb0EL9ggml_prec30ELb0ELb0EEvPKcS3_PKiS5_PK25ggml_cuda_mm_id_tile_specPfS9_PKf11ggml_glu_opfSB_SB_5uint3iiiiiSD_SD_iiiSD_SD_iiiSD_") ? 1 : !strcmp(f->name,"_ZL9mul_mat_qIL9ggml_type14ELi64ELb0EL9ggml_prec30ELb1ELb0EEvPKcS3_PKiS5_PK25ggml_cuda_mm_id_tile_specPfS9_PKf11ggml_glu_opfSB_SB_5uint3iiiiiSD_SD_iiiSD_SD_iiiSD_") ? 2 : 0;
++    if(!which || f->r_module || !getenv("Q9_DUO") || getenv("MMQ_DISABLE"))return;
++    CudaVkContext *c=f->module->context;
++    VkCuModuleCreateInfoNVX info={.sType=VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX,.dataSize=sizeof(mmq_blob),.pData=mmq_blob};
++    VkCuModuleNVX m=VK_NULL_HANDLE;
++    if(c->vk.CreateCuModuleNVX(c->device,&info,NULL,&m)!=VK_SUCCESS)return;
++    f->r_module=m;
++    VkCuFunctionCreateInfoNVX fi={.sType=VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX,.module=m,.pName=which==2?"ada1":"ada0"};
++    VkCuFunctionNVX fn=VK_NULL_HANDLE;
++    if(c->vk.CreateCuFunctionNVX(c->device,&fi,NULL,&fn)==VK_SUCCESS){
++        f->r_fused=fn;
++        f->mmq_mode=which;
++    }
++}
++static bool matched(const void *const *p, size_t count, unsigned which,
++                    unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm) {
++    if (count!=29 || (which!=1 && which!=2) || gz!=1 || bx!=32 || by!=8 || bz!=1 || sm!=48384) return false;
++    bool fused=which==2;
++    if(!rd8(p[0]) || !rd8(p[2]) || !rd8(p[5]) || !!rd8(p[1])!=fused ||
++       rd8(p[3]) || rd8(p[4]) || rd8(p[6]) || rd8(p[7]) || rd8(p[10]) || rd8(p[11])) return false;
++    if((rd8(p[2])&15) || (fused && rd4(p[8])!=2)) return false;
++    unsigned rows=rd4(p[13]),b=rd4(p[15]);
++    if(fused ? !(rows==12288 && b==16 && gx==4 && gy==192) :
++        !(gy==1 && gx==rows/32 && ((b==16 && (rows==4096 || rows==8192)) || (b==48 && rows==4096)))) return false;
++    if(rd4(p[14])!=256 || rd4(p[16])!=256 || rd4(p[17])!=rows ||
++       rd4((const char*)p[12]+8)!=b || rd4((const char*)p[28]+8)!=4) return false;
++    for(int j=18;j<=23;j+=5){
++        if(rd4((const char*)p[j]+8)!=1 || rd4((const char*)p[j+1]+8)!=1 ||
++           rd4(p[j+2])!=rows*b || rd4(p[j+3])!=b*72*256 || rd4(p[j+4])!=rows*256) return false;
++    }
++    return true;
++}
++
+ int
+ cuda_vk_function_create(CudaVkModule *module,
+                         const char *name,
+@@ -4220,6 +4257,7 @@
+         return vk_error(error, error_capacity, "vkCreateCuFunctionNVX", result);
+     }
+     rms_prepare(function);
++    mmq_prepare(function);
+     module->live_functions++;
+     *out = function;
+     return 0;
+@@ -4432,6 +4470,15 @@
+         .paramCount = parameter_count,
+         .pParams = params,
+     };
++    if(function->mmq_mode && matched(params, parameter_count, function->mmq_mode,
++            grid_x,grid_y,grid_z,block_x,block_y,block_z,shared_memory_bytes)) {
++        launch_info.function=function->r_fused;
++        if(function->mmq_mode==1){
++            launch_info.gridDimX=4;
++            launch_info.gridDimY=grid_x/4;
++        }
++        if(getenv("MMQ_AUDIT"))fprintf(stderr,"\nADA_MMQ %u %u %u\n",function->mmq_mode,rd4(params[13]),rd4(params[15]));
++    }
+     if(combine){
+         launch_info.function=function->r_fused;launch_info.blockDimY=1;
+         launch_info.paramCount=7;launch_info.pParams=duo_args;

@@ -1,0 +1,52 @@
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -2927,15 +2927,7 @@
+         return;
+     }
+
+-    // Apply frequency and presence penalties to the cur_p
+-    for (size_t i = 0; i < cur_p->size; ++i) {
+-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+-        if (token_iter == ctx->token_count.end()) {
+-            continue;
+-        }
+-
+-        const int count = token_iter->second;
+-
++    auto apply_one = [&](size_t i, int count) {
+         assert(count > 0 && count <= ctx->penalty_last_n);
+
+         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+@@ -2947,6 +2939,32 @@
+         }
+
+         cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++    };
++
++    // Dense candidates in vocab order: only the history can have penalties.
++    // Verify every id first. Subsets, duplicates and sorted lists use the original lookup.
++    bool dense = cur_p->size == (size_t) ctx->n_vocab;
++    if (dense) {
++        for (size_t i = 0; i < cur_p->size; ++i) {
++            if (cur_p->data[i].id != (llama_token) i) {
++                dense = false;
++                break;
++            }
++        }
++    }
++    if (dense) {
++        for (const auto & kv : ctx->token_count) {
++            if ((size_t) kv.first < cur_p->size) {
++                apply_one(kv.first, kv.second);
++            }
++        }
++    } else {
++        for (size_t i = 0; i < cur_p->size; ++i) {
++            const auto it = ctx->token_count.find(cur_p->data[i].id);
++            if (it != ctx->token_count.end()) {
++                apply_one(i, it->second);
++            }
++        }
+     }
+
+     cur_p->sorted = false;

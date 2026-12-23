@@ -1,0 +1,461 @@
+--- a/backend.c
++++ b/backend.c
+@@ -84,6 +84,13 @@
+ };
+
+ struct CudaVkContext {
++    unsigned held,duos;
++    struct {CudaVkFunction *fn;uint64_t arg[23][10];} hold[3];
++    uint64_t saved_x,saved_q;
++    unsigned phase, q_hits[5],q_groups;
++    CudaVkFunction *rms_fn;
++    uint64_t rms_args[26][2];
++    unsigned rms_hit,rms_miss,rms_stage;
+     void *icd_library;
+     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
+     VkInstance instance;
+@@ -102,6 +109,8 @@
+     int retire_poll_only;
+     /* Reusable 64 KiB upload staging buffers, see acquire_upload_staging. */
+     struct CudaVkBuffer *upload_pool[32];
++    /* One completed, host-only upload. Never borrowed or still in flight. */
++    struct CudaVkBuffer *weight_scratch;
+     uint32_t upload_pool_count;   /* prepare_submission_slot: retire finished work, do not flush */
+     VkPhysicalDevice physical_device;
+     VkDevice device;
+@@ -142,6 +151,13 @@
+     nvkCudaVaGuard va_guard;
+ };
+
++#ifdef Q9_TRACE
++static void q9_record(const char *event,size_t bytes,uint64_t us) {
++    fprintf(stderr,"\nQ9 %s %zu %llu\n",event,bytes,(unsigned long long)us);
++}
++#else
++#define q9_record(...) ((void)0)
++#endif
+ struct CudaVkBuffer {
+     CudaVkContext *context;
+     VkBuffer buffer;
+@@ -153,6 +169,7 @@
+     size_t size;
+     int host_pinned;
+     int upload_pooled;   /* returns to context->upload_pool instead of being freed */
++    bool weight_upload;
+     bool borrowed;
+     uint32_t sparse_memory_types;
+ };
+@@ -174,6 +191,10 @@
+ struct CudaVkFunction {
+     CudaVkModule *module;
+     VkCuFunctionNVX handle;
++    VkCuModuleNVX r_module;
++    VkCuFunctionNVX r_fused;
++    bool is_quant;
++    unsigned qkind;
+     char *name;
+     size_t live_submissions;
+     int destroy_requested;
+@@ -746,6 +767,59 @@
+     return limit;
+ }
+
++static void drain_hold(CudaVkContext *c){
++    for(unsigned i=0;i<c->held;i++){
++        const void *p[23];for(int j=0;j<23;j++)p[j]=c->hold[i].arg[j];
++        VkCuLaunchInfoNVX li={.sType=VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,.function=c->hold[i].fn->handle,
++             .gridDimX=i?1:32,.gridDimY=1,.gridDimZ=1,.blockDimX=i==0?32:i==1?16:256,.blockDimY=i?1:4,.blockDimZ=1,
++             .paramCount=i==0?19:i==1?23:7,.pParams=p};
++        c->vk.CmdCuLaunchKernelNVX(c->open_command_buffer,&li);
++        VkMemoryBarrier m={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
++         .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT};
++        c->vk.CmdPipelineBarrier(c->open_command_buffer,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&m,0,NULL,0,NULL);
++    }
++    c->held=0;
++}
++static void rms_flush(CudaVkContext *c){
++    if (!c->rms_fn) return;
++    const void *p[26];
++    for(int i=0;i<26;i++)p[i]=c->rms_args[i];
++    VkCuLaunchInfoNVX li={
++        .sType=VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,.function=c->rms_fn->handle,
++        .gridDimX=1,.gridDimY=1,.gridDimZ=1,.blockDimX=1024,.blockDimY=1,.blockDimZ=1,
++        .sharedMemBytes=128,.paramCount=26,.pParams=p};
++    c->vk.CmdCuLaunchKernelNVX(c->open_command_buffer,&li);
++    c->rms_fn=NULL;
++    VkMemoryBarrier m={
++        .sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
++        .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
++                       VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT};
++    c->vk.CmdPipelineBarrier(c->open_command_buffer,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&m,0,NULL,0,NULL);
++#ifdef Q9_TRACE
++    c->rms_miss++;
++#endif
++}
++static uint64_t val64(const void *p){uint64_t x;memcpy(&x,p,8);return x;}
++static uint32_t val32(const void *p){uint32_t x;memcpy(&x,p,4);return x;}
++static bool apart(uint64_t a,uint64_t l,uint64_t b,uint64_t r){
++    return a<=b? b-a>=l : a-b>=r;
++}
++static bool rms_ok(const void *const *p){
++    uint64_t x=val64(p[0]),d=val64(p[1]),m=val64(p[9]);
++    return x && d && m && !((x|d|m)&15) && val32(p[2])==4096 &&
++        val32(p[3])==1 && val32(p[4])==1 && val64(p[5])==4096 &&
++        val32((const char *)p[13]+8)==4096 && !val64(p[17]) &&
++        (x==d||apart(x,16384,d,16384)) && apart(m,16384,d,16384);
++}
++static bool quant_ok(CudaVkContext *c,const void *const *p){
++    uint64_t q=val64(p[1]),d=val64(c->rms_args[1]);
++    return val64(p[0])==d && q && !(q&3) && val64(p[2])==4096 && val64(p[6])==4096 &&
++        val32(p[7])==1 && val32((const char *)p[8]+8)==1 && apart(q,4608,d,16384) &&
++        apart(q,4608,val64(c->rms_args[0]),16384) && apart(q,4608,val64(c->rms_args[9]),16384);
++}
++
+ static int
+ close_open_command_buffer(CudaVkContext *context, char *error, size_t error_capacity)
+ {
+@@ -753,6 +827,9 @@
+     struct CudaVkSubmission *owner = context->open_command_buffer_last;
+     if (command_buffer == VK_NULL_HANDLE)
+         return 0;
++    drain_hold(context);
++    rms_flush(context);
++    context->phase=0;
+     context->open_command_buffer = VK_NULL_HANDLE;
+     context->open_command_buffer_last = NULL;
+     VkResult result = context->vk.EndCommandBuffer(command_buffer);
+@@ -860,6 +937,7 @@
+         return;
+     }
+     if (!context->poisoned && !buffer->borrowed) {
++        q9_record((buffer->memory_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "v-" : "h-",buffer->allocation_size,0);
+         if (buffer->mapped)
+             context->vk.UnmapMemory(context->device, buffer->memory);
+         if (buffer->buffer != VK_NULL_HANDLE)
+@@ -1712,6 +1790,11 @@
+         buffer_finalize(context->download_staging);
+         context->download_staging = NULL;
+     }
++    if (context->weight_scratch) {
++        CudaVkBuffer *idle = context->weight_scratch;
++        context->weight_scratch = NULL;
++        buffer_finalize(idle);
++    }
+     while (context->upload_pool_count)
+         buffer_finalize(context->upload_pool[--context->upload_pool_count]);
+     close_host_queue(context);
+@@ -1771,6 +1854,10 @@
+     CudaVkContext *context = module->context;
+     if (!context->poisoned && function->handle != VK_NULL_HANDLE)
+         context->vk.DestroyCuFunctionNVX(context->device, function->handle, NULL);
++    if (function->r_module && !context->poisoned) {
++        if(function->r_fused)context->vk.DestroyCuFunctionNVX(context->device,function->r_fused,NULL);
++        context->vk.DestroyCuModuleNVX(context->device,function->r_module,NULL);
++    }
+     free(function->name);
+     free(function);
+     if (module->live_functions > 0)
+@@ -1816,6 +1903,15 @@
+     submission->retained_buffer = NULL;
+     submission->retained_timestamp = NULL;
+     submission->function = NULL;
++    /* Only retirement hands ownership back. Error paths free as usual. */
++    if (retained_buffer && retained_buffer->weight_upload &&
++        !context->destroy_requested && !context->poisoned && !context->finalizing &&
++        (!context->weight_scratch ||
++         context->weight_scratch->size < retained_buffer->size)) {
++        CudaVkBuffer *old = context->weight_scratch;
++        context->weight_scratch = retained_buffer;
++        retained_buffer = old;
++    }
+     buffer_finalize(retained_buffer);
+     cuda_vk_timestamp_release(retained_timestamp);
+     if (function && function->live_submissions > 0)
+@@ -2433,6 +2529,11 @@
+         buffer_finalize(staging);
+     }
+     pthread_mutex_unlock(&download_staging_lock);
++    if (context->weight_scratch) {
++        CudaVkBuffer *idle = context->weight_scratch;
++        context->weight_scratch = NULL;
++        buffer_finalize(idle);
++    }
+     while (context->upload_pool_count)
+         buffer_finalize(context->upload_pool[--context->upload_pool_count]);
+     context->retiring_submissions = was_retiring;
+@@ -2957,6 +3058,7 @@
+         return vk_error(error, error_capacity, "vkMapMemory", result);
+     }
+
++    q9_record((memory_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "v+" : "h+",buffer->allocation_size,0);
+     context->child_count++;
+     *out = buffer;
+     return 0;
+@@ -3223,8 +3325,22 @@
+ acquire_upload_staging(CudaVkContext *context, size_t size, CudaVkBuffer **out,
+                        char *error, size_t error_capacity)
+ {
+-    if (size > UPLOAD_POOL_BUFFER_SIZE)
+-        return buffer_create_internal(context, size, TRANSFER_SCRATCH, out, error, error_capacity);
++    if (size > UPLOAD_POOL_BUFFER_SIZE) {
++        const char *opt = getenv("NVK_CUDA_REUSE_WEIGHTS");
++        const int reusable = opt && !strcmp(opt, "1") && size <= 64u * 1024u * 1024u;
++        if (reusable && context->weight_scratch && size <= context->weight_scratch->size) {
++            *out = context->weight_scratch;
++            context->weight_scratch = NULL;
++            return 0;
++        }
++        int status = buffer_create_internal(context, size, TRANSFER_SCRATCH, out,
++                                            error, error_capacity);
++        if (!status && reusable && (*out)->mapped &&
++            (*out)->allocation_size <= 64u * 1024u * 1024u &&
++            !((*out)->memory_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            (*out)->weight_upload = true;
++        return status;
++    }
+     if (context->upload_pool_count) {
+         *out = context->upload_pool[--context->upload_pool_count];
+         return 0;
+@@ -3285,9 +3401,17 @@
+         }
+     }
+     CudaVkBuffer *staging = NULL;
++#ifdef Q9_TRACE
++    uint64_t stamp=monotonic_time_ns();
++#endif
+     if (acquire_upload_staging(context, size, &staging, error, error_capacity) != 0)
+         return -1;
++    q9_record("acquire",size,(monotonic_time_ns()-stamp)/1000);
++#ifdef Q9_TRACE
++    stamp=monotonic_time_ns();
++#endif
+     memcpy(staging->mapped, source, size);
++    q9_record("memcpy",size,(monotonic_time_ns()-stamp)/1000);
+     if (buffer_cache_operation(staging, 1, 0, size,
+                                error, error_capacity) != 0) {
+         buffer_finalize(staging);
+@@ -3961,6 +4085,102 @@
+     return buffer;
+ }
+
++
++static unsigned rd1(const void *p){return *(const unsigned char *)p;}
++static uint32_t rd4(const void *p){return val32(p);}
++static uint64_t rd8(const void *p){return val64(p);}
++static bool outside(CudaVkContext *c,uint64_t d,size_t n){
++    return d && d<=UINT64_MAX-n && apart(c->saved_x,16384,d,n) && apart(c->saved_q,4608,d,n);
++}
++#ifdef REUSE_AUDIT
++_Thread_local unsigned audit_hit;
++#endif
++// Reject everything not on an observed path with known write regions.
++static unsigned reuse_step(CudaVkContext *c,unsigned k,bool fuse,const void *const *p,size_t n,
++ unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm){
++    if(fuse)c->phase=1;
++    if(!c->phase)return 0;
++    if(c->phase==3 && k==12)c->phase=84;
++    switch(c->phase){
++case 1: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && fuse && rd8(p[0])!=0 && rd8(p[1])!=0 && apart(rd8(p[0]),16384,rd8(p[1]),4608)){c->saved_x=rd8(p[0]);c->saved_q=rd8(p[1]);c->phase=2;return 0;} break;
++case 2: if(gx==8192 && gy==1 && gz==1 && bx==32 && by==4 && bz==1 && sm==0 &&
++    k==2 && n==19 && rd8(p[2])==0ULL && rd4(p[5])==4096ULL && rd4(p[7])==16ULL && rd4(p[8])==128ULL && rd4(p[9])==8192ULL && rd4(p[11])==131072ULL && rd4(p[12])==128ULL && rd4(p[13])==8192ULL && rd4(p[15])==131072ULL && rd4(p[16])==128ULL && rd4(p[17])==8192ULL && rd4(p[18])==0ULL && outside(c,rd8(p[4]),32768) && rd8(p[1])==c->saved_q){c->phase=3;return 0;} break;
++case 3: if(gx==128 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==3 && n==9 && rd8(p[3])==3ULL && rd8(p[4])==8192ULL && rd8(p[5])==1ULL && rd8(p[6])==4ULL && rd8(p[7])==8192ULL && rd8(p[8])==1ULL && outside(c,rd8(p[2]),131072)){c->phase=4;return 0;} break;
++case 4: if(gx==384 && gy==1 && gz==1 && bx==64 && by==1 && bz==1 && sm==0 &&
++    k==4 && n==17 && rd8(p[2])==24576ULL && rd8(p[3])==3ULL && rd8(p[4])==8192ULL && rd8(p[5])==1ULL && rd8(p[6])==4ULL && rd8(p[7])==16ULL && rd8(p[8])==131072ULL && rd8(p[9])==131072ULL && rd8(p[10])==24576ULL && rd8(p[11])==1ULL && rd8(p[12])==1ULL && rd8(p[13])==4ULL && rd8(p[14])==98304ULL && rd8(p[15])==98304ULL && rd8(p[16])==98304ULL && outside(c,rd8(p[1]),98304)){c->phase=5;return 0;} break;
++case 5: if(gx==1 && gy==64 && gz==1 && bx==128 && by==1 && bz==1 && sm==0 &&
++    k==5 && n==12 && rd8(p[2])==0ULL && rd4(p[3])==4ULL && rd4(p[4])==16ULL && rd4(p[5])==131072ULL && rd4(p[6])==16ULL && rd4(p[8])==4ULL && rd4(p[9])==32768ULL && rd4(p[10])==32768ULL && rd8(p[11])==1ULL && outside(c,rd8(p[7]),32768)){c->phase=6;return 0;} break;
++case 6: if(gx==16 && gy==1 && gz==1 && bx==32 && by==1 && bz==1 && sm==0 &&
++    k==6 && n==26 && rd4(p[2])==128ULL && rd4(p[3])==1ULL && rd4(p[4])==1ULL && rd8(p[5])==128ULL && rd8(p[6])==8192ULL && rd8(p[7])==8192ULL && rd8(p[9])==0ULL && rd8(p[10])==0ULL && rd8(p[11])==0ULL && rd8(p[12])==0ULL && rd8(p[17])==0ULL && rd8(p[18])==0ULL && rd8(p[19])==0ULL && rd8(p[20])==0ULL && rd4(p[25])==1035273459ULL && outside(c,rd8(p[1]),8192)){c->phase=7;return 0;} break;
++case 7: if(gx==16 && gy==1 && gz==1 && bx==32 && by==1 && bz==1 && sm==0 &&
++    k==6 && n==26 && rd4(p[2])==128ULL && rd4(p[3])==1ULL && rd4(p[4])==1ULL && rd8(p[5])==128ULL && rd8(p[6])==8192ULL && rd8(p[7])==8192ULL && rd8(p[9])==0ULL && rd8(p[10])==0ULL && rd8(p[11])==0ULL && rd8(p[12])==0ULL && rd8(p[17])==0ULL && rd8(p[18])==0ULL && rd8(p[19])==0ULL && rd8(p[20])==0ULL && rd4(p[25])==1035273459ULL && outside(c,rd8(p[1]),8192)){c->phase=8;return 0;} break;
++case 8: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && rd8(p[0])==c->saved_x && rd8(p[1])==c->saved_q){c->phase=9;return 8;} break;
++case 9: if(gx==32 && gy==1 && gz==1 && bx==32 && by==4 && bz==1 && sm==0 &&
++    k==2 && n==19 && rd8(p[2])==0ULL && rd4(p[5])==4096ULL && rd4(p[7])==16ULL && rd4(p[8])==128ULL && rd4(p[9])==32ULL && rd4(p[11])==512ULL && rd4(p[12])==128ULL && rd4(p[13])==32ULL && rd4(p[15])==512ULL && rd4(p[16])==128ULL && rd4(p[17])==32ULL && rd4(p[18])==0ULL && outside(c,rd8(p[4]),128) && rd8(p[1])==c->saved_q){c->phase=10;return 0;} break;
++case 10: if(gx==1 && gy==1 && gz==1 && bx==16 && by==1 && bz==1 && sm==0 &&
++    k==7 && n==23 && rd4(p[3])==32ULL && rd4(p[4])==1ULL && rd4(p[5])==1ULL && rd4(p[11])==0ULL && rd4(p[12])==0ULL && rd4(p[13])==0ULL && rd4(p[14])==1ULL && rd4(p[15])==0ULL && rd4(p[16])==0ULL && rd4(p[17])==0ULL && rd4(p[18])==1ULL && rd4(p[19])==0ULL && rd4(p[20])==0ULL && rd4(p[21])==0ULL && outside(c,rd8(p[2]),128) && rd4((const char *)p[6]+8)==1){c->phase=11;return 0;} break;
++case 11: if(gx==1 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==8 && n==7 && rd8(p[3])==32ULL && rd8(p[4])==32ULL && rd8(p[5])==32ULL && rd8(p[6])==32ULL && outside(c,rd8(p[2]),128)){c->phase=12;return 0;} break;
++case 12: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && rd8(p[0])==c->saved_x && rd8(p[1])==c->saved_q){c->phase=13;return 12;} break;
++case 13: if(gx==32 && gy==1 && gz==1 && bx==32 && by==4 && bz==1 && sm==0 &&
++    k==2 && n==19 && rd8(p[2])==0ULL && rd4(p[5])==4096ULL && rd4(p[7])==16ULL && rd4(p[8])==128ULL && rd4(p[9])==32ULL && rd4(p[11])==512ULL && rd4(p[12])==128ULL && rd4(p[13])==32ULL && rd4(p[15])==512ULL && rd4(p[16])==128ULL && rd4(p[17])==32ULL && rd4(p[18])==0ULL && outside(c,rd8(p[4]),128) && rd8(p[1])==c->saved_q){c->phase=14;return 0;} break;
++case 14: if(gx==1 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==9 && n==3 && rd4(p[2])==32ULL && outside(c,rd8(p[1]),128)){c->phase=15;return 0;} break;
++case 15: if(gx==32 && gy==1 && gz==8 && bx==32 && by==4 && bz==1 && sm==0 &&
++    k==10 && n==26 && rd8(p[8])==32ULL && rd8(p[9])==1ULL && rd8(p[10])==1ULL && rd8(p[11])==128ULL && rd8(p[12])==2048ULL && rd8(p[13])==2048ULL && rd8(p[14])==128ULL && rd8(p[15])==8192ULL && rd8(p[16])==8192ULL && rd8(p[17])==1ULL && rd8(p[18])==32ULL && rd8(p[19])==32ULL && rd4(p[22])==1035273459ULL && rd8(p[23])==0ULL && rd4(p[24])==1ULL && outside(c,rd8(p[6]),16384) && outside(c,rd8(p[7]),2097152)){c->phase=16;return 0;} break;
++case 16: if(gx==32 && gy==1 && gz==1 && bx==32 && by==1 && bz==1 && sm==0 &&
++    k==11 && n==26 && rd4(p[2])==128ULL && rd4(p[3])==1ULL && rd4(p[4])==1ULL && rd8(p[5])==128ULL && rd8(p[6])==4096ULL && rd8(p[7])==4096ULL && rd8(p[10])==128ULL && rd8(p[11])==128ULL && rd8(p[12])==128ULL && rd8(p[17])==0ULL && rd8(p[18])==0ULL && rd8(p[19])==0ULL && rd8(p[20])==0ULL && rd4(p[25])==1065353216ULL && outside(c,rd8(p[1]),16384)){c->phase=17;return 0;} break;
++case 17: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && rd8(p[0])==c->saved_x && rd8(p[1])==c->saved_q){c->phase=0;return 17;} break;
++case 84: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==128 &&
++    k==12 && n==34 && rd4(p[2])==256ULL && rd4(p[3])==1ULL && rd4(p[4])==1ULL && rd8(p[5])==512ULL && rd8(p[6])==8192ULL && rd8(p[7])==8192ULL && rd8(p[8])==256ULL && rd8(p[9])==4096ULL && rd8(p[10])==4096ULL && rd4(p[11])==897988541ULL && rd8(p[13])==256ULL && rd8(p[14])==256ULL && rd8(p[15])==256ULL && rd4(p[20])==64ULL && rd4(p[24])==1065353216ULL && rd4(p[26])==1058714411ULL && rd8(p[27])==0ULL && rd8(p[29])==0ULL && rd4(p[30])==0ULL && rd1(p[31])==0ULL && rd1(p[32])==1ULL && rd1(p[33])==1ULL && outside(c,rd8(p[1]),16384)){c->phase=85;return 0;} break;
++case 85: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && rd8(p[0])==c->saved_x && rd8(p[1])==c->saved_q){c->phase=86;return 85;} break;
++case 86: if(gx==1024 && gy==1 && gz==1 && bx==32 && by==4 && bz==1 && sm==0 &&
++    k==2 && n==19 && rd8(p[2])==0ULL && rd4(p[5])==4096ULL && rd4(p[7])==16ULL && rd4(p[8])==128ULL && rd4(p[9])==1024ULL && rd4(p[11])==16384ULL && rd4(p[12])==128ULL && rd4(p[13])==1024ULL && rd4(p[15])==16384ULL && rd4(p[16])==128ULL && rd4(p[17])==1024ULL && rd4(p[18])==0ULL && outside(c,rd8(p[4]),4096) && rd8(p[1])==c->saved_q){c->phase=87;return 0;} break;
++case 87: if(gx==16 && gy==1 && gz==1 && bx==256 && by==1 && bz==1 && sm==0 &&
++    k==1 && n==9 && rd8(p[2])==4096ULL && rd8(p[3])==4096ULL && rd8(p[4])==4096ULL && rd8(p[5])==4096ULL && rd8(p[6])==4096ULL && rd4(p[7])==1ULL && rd4((const char *)p[8]+8)==1 && rd8(p[0])==c->saved_x && rd8(p[1])==c->saved_q){c->phase=0;return 87;} break;
++    default:break;
++    }
++    c->phase=0;
++    return 0;
++}
++
++#include "rms.inc"
++#include "duo.inc"
++static void rms_prepare(CudaVkFunction *f) {
++    if(!getenv("NVK_RMS8") || kernel_host_barriers() || getenv("NVK_CUDA_KERNEL_PRE_BARRIER")) return;
++    if(getenv("NVK_Q9_REUSE")){
++        if(!strcmp(f->name,"_ZL13quantize_q8_1IfEvPKT_Pvxxxxxj5uint3"))f->qkind=1;
++        if(!strcmp(f->name,"_ZL13mul_mat_vec_qIL9ggml_type14ELi1ELb0ELb0ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjS7_jjjS7_jjjj"))f->qkind=2;
++        if(!strcmp(f->name,"_ZL11concat_contIjLi0EEvPKT_S2_PS0_xxxxxx"))f->qkind=3;
++        if(!strcmp(f->name,"_ZL10cpy_scalarIXadL_ZL12cpy_1_scalarIffEvPKcPcEEEvS2_S3_xxxxxxxxxxxxxxx"))f->qkind=4;
++        if(!strcmp(f->name,"_ZL12ssm_conv_f32ILb1ELm128ELm4EEvPKfS1_S1_iiiiPfiiix"))f->qkind=5;
++        if(!strcmp(f->name,"_ZL12rms_norm_f32IfLi32ELi1ELb1ELb0ELb0ELb1EfEvPKT_PS0_iiixxxfPKfxxx5uint3S6_S6_S6_PKT6_xxxS6_S6_S6_S6_f"))f->qkind=6;
++        if(!strcmp(f->name,"_ZL11k_bin_bcastIXadL_ZL6op_addffEEfffJPKfEEvPKT0_PKT1_PT2_jjj5uint3SA_SA_SA_SA_jjjjjjjjjjjDpT3_"))f->qkind=7;
++        if(!strcmp(f->name,"_ZL21unary_gated_op_kernelIXadL_ZL11op_softplusfEEfEvPKT0_S2_PS0_xxxx"))f->qkind=8;
++        if(!strcmp(f->name,"_ZL15unary_op_kernelIXadL_ZL10op_sigmoidfEEfEvPKT0_PS0_i"))f->qkind=9;
++        if(!strcmp(f->name,"_Z20gated_delta_net_cudaILi128ELb0ELb0ELb0ELi4EEvPKfS1_S1_S1_S1_S1_PfS2_xxxxxxxxxxxx5uint3S3_fxi15gdn_replay_args"))f->qkind=10;
++        if(!strcmp(f->name,"_ZL12rms_norm_f32IfLi32ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiixxxfPKfxxx5uint3S6_S6_S6_PKT6_xxxS6_S6_S6_S6_f"))f->qkind=11;
++        if(!strcmp(f->name,"_ZL21rms_norm_mul_rope_f32ILi256ELb0EfLb1EEvPKfPT1_iiixxxxxxfS1_xxx5uint3S4_S4_S4_iPKifff14rope_corr_dimsfS1_14mrope_sectionsPKxibbb"))f->qkind=12;
++    }
++    if(!strcmp(f->name,"_ZL13quantize_q8_1IfEvPKT_Pvxxxxxj5uint3"))f->is_quant=true;
++    bool dual=f->qkind==2 && getenv("Q9_DUO");
++    if(!dual && strcmp(f->name,"_ZL12rms_norm_f32IfLi1024ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiixxxfPKfxxx5uint3S6_S6_S6_PKT6_xxxS6_S6_S6_S6_f"))return;
++    CudaVkContext *c=f->module->context;
++    VkCuModuleCreateInfoNVX info={.sType=VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX,.dataSize=dual?sizeof(duo_blob):sizeof(rms_blob),.pData=dual?duo_blob:rms_blob};
++    VkCuModuleNVX m=VK_NULL_HANDLE;
++    if(c->vk.CreateCuModuleNVX(c->device,&info,NULL,&m)!=VK_SUCCESS)return;
++    f->r_module=m;
++    VkCuFunctionCreateInfoNVX fi={.sType=VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX,.module=m,.pName=dual?"duo":"rms8"};
++    VkCuFunctionNVX fn=VK_NULL_HANDLE;
++    if(c->vk.CreateCuFunctionNVX(c->device,&fi,NULL,&fn)==VK_SUCCESS)f->r_fused=fn;
++}
++
+ int
+ cuda_vk_function_create(CudaVkModule *module,
+                         const char *name,
+@@ -3999,6 +4219,7 @@
+         free(function);
+         return vk_error(error, error_capacity, "vkCreateCuFunctionNVX", result);
+     }
++    rms_prepare(function);
+     module->live_functions++;
+     *out = function;
+     return 0;
+@@ -4079,6 +4300,89 @@
+         return -1;
+     }
+     VkCommandBuffer command_buffer = context->open_command_buffer;
++    const bool simple = grid_y==1 && grid_z==1 && block_y==1 && block_z==1 && !context->kernel_trace_enabled;
++    bool fuse = context->rms_fn && simple && function->is_quant && parameter_count==9 &&
++                grid_x==16 && block_x==256 && !shared_memory_bytes && quant_ok(context,params);
++    if(context->rms_fn && !fuse)rms_flush(context);
++    unsigned previous=context->phase;
++    unsigned hit=0;
++    if(context->kernel_trace_enabled)context->phase=0;
++    else if(context->phase || fuse)
++        hit=reuse_step(context,function->qkind,fuse,params,parameter_count,grid_x,grid_y,grid_z,
++                       block_x,block_y,block_z,shared_memory_bytes);
++#ifdef REUSE_AUDIT
++    audit_hit=hit;
++#endif
++#ifdef Q9_TRACE
++    if(context->phase==2)context->q_groups++;
++    if(hit)context->q_hits[hit==8?0:hit==12?1:hit==17?2:hit==85?3:4]++;
++    if(grid_x==248320 && strstr(function->name,"mul_mat_vec_q")){
++        unsigned *q=context->q_hits;
++        fprintf(stderr,"\nRMS reuse %u %u %u %u %u %u\n",context->q_groups,q[0],q[1],q[2],q[3],q[4]);
++        memset(q,0,sizeof(context->q_hits));context->q_groups=0;
++    }
++#endif
++#ifdef REUSE_AUDIT
++    if(getenv("NVK_Q9_SHADOW"))hit=0;
++#endif
++    CudaVkContext *cc=context;
++    bool combine=false;
++    const void *duo_args[7];
++    if(cc->held && !hit && previous==13 && cc->phase==14 && cc->held==3 && function->r_fused){
++        uint64_t (*a)[10]=cc->hold[0].arg,(*b)[10]=cc->hold[1].arg,(*g)[10]=cc->hold[2].arg;
++        uint64_t o=a[4][0],z=b[2][0];
++        if(o==rd8(params[4]) && b[0][0]==o && g[0][0]==z && g[2][0]==z && apart(o,128,z,128) &&
++           apart(o,128,g[1][0],128) && apart(z,128,g[1][0],128) && apart(o,128,b[1][0],128) &&
++           apart(z,128,b[1][0],128) && apart(o,128,a[0][0],107520) && apart(z,128,a[0][0],107520) &&
++           apart(o,128,rd8(params[0]),107520) && apart(z,128,rd8(params[0]),107520)){
++            duo_args[0]=a[0];duo_args[1]=params[0];duo_args[2]=params[1];duo_args[3]=b[1];
++            duo_args[4]=g[1];duo_args[5]=b[2];duo_args[6]=params[4];
++            combine=true;cc->held=0;
++#ifdef Q9_TRACE
++            cc->duos++;
++#endif
++        }
++    }
++    if(((previous==9 && !cc->held && function->r_fused && cc->pending_count+5<=submit_batch_limit()) ||
++       (cc->held && cc->held<3 && previous==9+cc->held)) && cc->phase==previous+1){
++        static const unsigned char sizes[3][23]={{8,8,8,80,8,4,12,4,4,4,12,4,4,4,12,4,4,4,4},{8,8,8,4,4,4,12,12,12,12,12,4,4,4,4,4,4,4,4,4,4,4,8},{8,8,8,8,8,8,8}};
++        unsigned slot=cc->held;
++        for(unsigned j=0;j<parameter_count;j++)memcpy(cc->hold[slot].arg[j],params[j],sizes[slot][j]);
++        cc->hold[slot].fn=function;
++        int ret=submit_recorded_command(cc,VK_NULL_HANDLE,function,NULL,NULL,NULL,submission_serial,error,error_capacity);
++        if(!ret)cc->held++;
++        return ret;
++    }
++    if(cc->held && hit!=12)drain_hold(cc);
++#ifdef Q9_TRACE
++    if(grid_x==248320 && strstr(function->name,"mul_mat_vec_q")){
++        fprintf(stderr,"\nRMS duo %u\n",cc->duos);cc->duos=0;
++    }
++#endif
++    // Keep submission, dependency tracking and the original producer barrier.
++    if(hit)return submit_recorded_command(context,VK_NULL_HANDLE,function,NULL,NULL,NULL,
++                                           submission_serial,error,error_capacity);
++#ifdef Q9_TRACE
++    if(grid_x==248320 && strstr(function->name,"mul_mat_vec_q")){
++        fprintf(stderr,"\nRMS step %u %u %u\n",context->rms_stage,context->rms_hit,context->rms_miss);
++        context->rms_stage=context->rms_hit=context->rms_miss=0;
++    }
++#endif
++    // Keep both submission records and their shared fence. At any boundary
++    // close_open_command_buffer emits the unmodified operation before End.
++    if(simple && function->r_fused && grid_x==1 && block_x==1024 && shared_memory_bytes==128 &&
++       parameter_count==26 && rms_ok(params) && context->pending_count+1 < submit_batch_limit()){
++        static const unsigned char sizes[]={8,8,4,4,4,8,8,8,4,8,8,8,8,12,12,12,12,8,8,8,8,12,12,12,12,4};
++        for(int i=0;i<26;i++)memcpy(context->rms_args[i],params[i],sizes[i]);
++        int rc=submit_recorded_command(context,VK_NULL_HANDLE,function,NULL,NULL,NULL,submission_serial,error,error_capacity);
++        if(!rc){
++            context->rms_fn=function;
++#ifdef Q9_TRACE
++            context->rms_stage++;
++#endif
++        }
++        return rc;
++    }
+
+     const int host_barriers = kernel_host_barriers();
+     VkMemoryBarrier host_to_device = {
+@@ -4128,6 +4432,21 @@
+         .paramCount = parameter_count,
+         .pParams = params,
+     };
++    if(combine){
++        launch_info.function=function->r_fused;launch_info.blockDimY=1;
++        launch_info.paramCount=7;launch_info.pParams=duo_args;
++    }
++    const void *ra[5];
++    if(fuse){
++        ra[0]=context->rms_args[0];ra[1]=context->rms_args[1];ra[2]=context->rms_args[9];
++        ra[3]=context->rms_args[8];ra[4]=params[1];
++        launch_info.function=context->rms_fn->r_fused;
++        launch_info.gridDimX=1;launch_info.blockDimX=1024;launch_info.paramCount=5;launch_info.pParams=ra;
++        context->rms_fn=NULL;
++#ifdef Q9_TRACE
++        context->rms_hit++;
++#endif
++    }
+     context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+     if (kernel_trace)
+         context->vk.CmdWriteTimestamp(command_buffer,

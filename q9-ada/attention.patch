@@ -1,0 +1,103 @@
+--- a/gemm_batched_ptrarray.cu
++++ b/gemm_batched_ptrarray.cu
+@@ -67,12 +67,67 @@
+ #define NVK_TILE_N 64
+ #define NVK_TILE_K 16
+
++// Specialization of the original 64x64, 256 thread CTA. One vector from
++// each operand per lane, no change to the sequence of FP32 FMAs.
++template<bool QK>
++static __device__ __forceinline__ void attn_tn(
++    const nvk_cublas_gemm_batched_ptrarray_params &p,
++    const uint16_t *a, const uint16_t *b, uint64_t c,
++    float at[][72], float bt[][72])
++{
++    const unsigned tid=threadIdx.x, r=tid>>2, k=(tid&3)*4;
++    const unsigned row0=blockIdx.x*64, col0=blockIdx.y*64;
++    const unsigned row=4*(tid%16), col=4*(tid/16);
++    float acc[4][4]={};
++    const uint16_t *ap=a+(row0+r)*p.lda+k;
++    const uint16_t *bp=b+(col0+r)*p.ldb+k;
++    for(unsigned base=0;base<p.k;base+=16){
++        const uint2 ax=*reinterpret_cast<const uint2*>(ap+base);
++        const uint2 bx=*reinterpret_cast<const uint2*>(bp+base);
++        if(base) __syncthreads();
++        #pragma unroll
++        for(int i=0;i<4;i++){
++            const uint16_t ai=(i<2?ax.x:ax.y)>>(16*(i&1));
++            const uint16_t bi=(i<2?bx.x:bx.y)>>(16*(i&1));
++            float af,bf;
++            if(QK){
++                af=__uint_as_float(unsigned(ai)<<16);
++                bf=__uint_as_float(unsigned(bi)<<16);
++            }else{
++                asm("cvt.f32.f16 %0, %1;" : "=f"(af) : "h"(ai));
++                asm("cvt.f32.f16 %0, %1;" : "=f"(bf) : "h"(bi));
++            }
++            at[k+i][r]=af;
++            bt[k+i][r]=bf;
++        }
++        __syncthreads();
++        #pragma unroll
++        for(int l=0;l<16;l++){
++            #pragma unroll
++            for(int j=0;j<4;j++){
++                #pragma unroll
++                for(int i=0;i<4;i++)
++                    acc[i][j]=__fmaf_rn(at[l][row+i],bt[l][col+j],acc[i][j]);
++            }
++        }
++    }
++    #pragma unroll
++    for(int j=0;j<4;j++){
++        #pragma unroll
++        for(int i=0;i<4;i++){
++            const unsigned idx=row0+row+i+(col0+col+j)*p.ldc;
++            if(QK) ((float*)c)[idx]=acc[i][j];
++            else ((uint16_t*)c)[idx]=nvk_gemm_float_to_f16(acc[i][j]);
++        }
++    }
++}
++
+ extern "C" __global__ void NVK_LAUNCH_BOUNDS_256
+ nvk_cublas_gemm_batched_ptrarray_tiled(
+     nvk_cublas_gemm_batched_ptrarray_params params)
+ {
+-    NVK_SHARED float a_tile[NVK_TILE_K][NVK_TILE_M + 4];
+-    NVK_SHARED float b_tile[NVK_TILE_K][NVK_TILE_N + 4];
++    NVK_SHARED float a_tile[NVK_TILE_K][NVK_TILE_M + 8];
++    NVK_SHARED float b_tile[NVK_TILE_K][NVK_TILE_N + 8];
+     const uint32_t batch = blockIdx.z;
+     const uint32_t row0 = blockIdx.x * NVK_TILE_M;
+     const uint32_t col0 = blockIdx.y * NVK_TILE_N;
+@@ -81,10 +136,28 @@
+     const uint32_t thread_col = (tid % 16u) * 4u;
+     if (batch >= params.batch_count)
+         return;
+-    const uint64_t a = ((const uint64_t *)(uintptr_t)params.a_array)[batch];
+-    const uint64_t b = ((const uint64_t *)(uintptr_t)params.b_array)[batch];
++    const bool use_inputs = params.alpha != 0.0f && params.k != 0;
++    const uint64_t a = use_inputs ? ((const uint64_t *)(uintptr_t)params.a_array)[batch] : 0;
++    const uint64_t b = use_inputs ? ((const uint64_t *)(uintptr_t)params.b_array)[batch] : 0;
+     const uint64_t c = ((const uint64_t *)(uintptr_t)params.c_array)[batch];
+
++    // Uniform per CTA. Unsupported strides, tails, types, alignments and
++    // epilogues stay on the original tiled path, including alpha=0 and K=0.
++    if (params.op_a==1 && params.op_b==0 && params.alpha==1.0f && params.beta==0.0f &&
++        params.k && params.k<=65536 && params.m<=65536 && params.n<=65536 &&
++        params.lda<=65535 && params.ldb<=65535 && params.ldc<=65535 &&
++        ((params.m|params.n)&63u)==0 && !(params.k&15u) &&
++        !((params.lda|params.ldb)&3u) && !((a|b)&7u)) {
++        if (params.input_type==NVK_GEMM_TYPE_BF16 && params.output_type==NVK_GEMM_TYPE_F32) {
++            attn_tn<true>(params,(const uint16_t*)a,(const uint16_t*)b,c,a_tile,b_tile);
++            return;
++        }
++        if (params.input_type==NVK_GEMM_TYPE_F16 && params.output_type==NVK_GEMM_TYPE_F16) {
++            attn_tn<false>(params,(const uint16_t*)a,(const uint16_t*)b,c,a_tile,b_tile);
++            return;
++        }
++    }
++
+     float acc[4][4];
+     for (int i = 0; i < 4; ++i)
+         for (int j = 0; j < 4; ++j)

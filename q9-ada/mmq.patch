@@ -1,0 +1,55 @@
+--- a/mmq.cuh
++++ b/mmq.cuh
+@@ -184,7 +184,7 @@
+ #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+         return 16;
+ #else
+-        return J >= 48 && J % 16 == 0 ? 32 : 16;
++        return 16;
+ #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+     }
+
+@@ -978,10 +978,10 @@
+         {
+             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+ #pragma unroll
+-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
++            for (int l0=0;l0<576;l0+=256) {
+                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+-                tile_y[l] = by0[l];
++                if(l<576) ((uint4*)tile_y)[l]=((const uint4*)by0)[l];
+             }
+         }
+
+@@ -994,10 +994,10 @@
+         {
+             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+ #pragma unroll
+-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
++            for (int l0=0;l0<576;l0+=256) {
+                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+-                tile_y[l] = by0[l];
++                if(l<576) ((uint4*)tile_y)[l]=((const uint4*)by0)[l];
+             }
+         }
+
+@@ -1020,7 +1020,7 @@
+ // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
+
+
+-extern "C" __global__ __launch_bounds__(256,1) void ada0(
++extern "C" __global__ __launch_bounds__(256,2) void ada0(
+         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+@@ -1313,7 +1313,7 @@
+ }
+
+
+-extern "C" __global__ __launch_bounds__(256,1) void ada1(
++extern "C" __global__ __launch_bounds__(256,2) void ada1(
+         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
