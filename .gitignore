@@ -60,3 +60,11 @@
 !/muse-128k/checks.csv
 !/muse-128k/results.csv
 !/muse-128k/task.py
+!/muse-128k/parity/
+!/muse-128k/parity/README.md
+!/muse-128k/parity/comparison.csv
+!/muse-128k/parity/medians.csv
+!/muse-128k/parity/memory.csv
+!/muse-128k/parity/profile.env
+!/muse-128k/parity/prompts.py
+!/muse-128k/parity/weights.sha256
