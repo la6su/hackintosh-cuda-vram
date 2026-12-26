@@ -1,0 +1,69 @@
+--- a/runner/glimmer_runner.cu
++++ b/runner/glimmer_runner.cu
+@@ -262,6 +262,33 @@
+     }
+ };
+ struct Layer {l::Weight q,k,v,gate,o,g,u,down;};
++// Muse tokenizer: " =", ":", space, LF. Opt-in line extraction, greedy only.
++struct Fields { int n, count, ids[64]; unsigned long long starts; };
++static Fields extract_fields(const vector<int>& x){
++    Fields f{};
++    for(size_t i=0;i+2<x.size();++i){
++        if((x[i]!=319&&x[i]!=38)||x[i+1]!=220)continue;
++        size_t j=i+2;
++        while(j<x.size()&&j-i<=17&&x[j]!=198&&x[j]!=220&&x[j]<200000)++j;
++        if(j>=x.size()||x[j]!=198||j==i+2)continue;
++        if(f.n+(f.n!=0)+(j-i-2)>64)return {};
++        if(f.n)f.ids[f.n++]=220;
++        f.starts|=1ULL<<f.n;
++        ++f.count;
++        for(size_t k=i+2;k<j;++k)f.ids[f.n++]=x[k];
++        i=j;
++    }
++    return f.count>=2?f:Fields{};
++}
++__global__ void field_guess(Fields f,int* ids){
++    int start=-1;
++    for(int i=0;i<f.n;++i)if(((f.starts>>i)&1)&&f.ids[i]==ids[0]){
++        if(start>=0)return;
++        start=i;
++    }
++    if(start>=0)for(int j=1;j<16&&start+j<f.n;++j)ids[j]=f.ids[start+j];
++}
++
+ struct Rank: t::Linear {
+     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
+     int head_rows=0;
+@@ -309,7 +336,7 @@
+     bool skip_head=false,rsag=false,tune=false,canonical=true;
+     int batch=16,dp=1,allocation=0;
+     bool fast_draft=env("GLIMMER_FAST_DRAFT",1);
+-    int proposal=0;
++    Fields hints{}; int proposal=0;
+     bool fuse_sum=false;
+     std::string pp_rows=getenv("GLIMMER_PP_ROWS")?getenv("GLIMMER_PP_ROWS"):"exact";
+     std::unique_ptr<prefill::Linear> row_lt;
+@@ -825,6 +852,7 @@
+                                  bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
+                 CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+             }
++            if(!directed&&hints.n)field_guess<<<1,1,0,stream>>>(hints,buf->ids);
+             mark("verify");
+             if(directed){
+                 // Acceptance on a fixed trajectory. Every row that can be
+@@ -989,6 +1017,7 @@
+     vector<uint16_t> previous_image;
+     void run(const Case& test,Options* options=nullptr){
+         bool resident=options!=nullptr;
++        for(auto& r:ranks)r->hints=(resident&&ranks.size()==1&&options->temperature==0&&!options->image_rows&&env("STRATA_FIELD_HINTS",0))?extract_fields(test.ids):Fields{};
+         bool discard=resident&&!options->reuse&&env("STRATA_NO_SNAPSHOT",0)&&!options->image_rows;
+         if(discard){previous.clear();previous_image.clear();}
+         const bool drafts=ranks[0]->cache!=nullptr;
+@@ -1230,6 +1259,7 @@
+             }
+             if(!ranks[0]->trace.empty())ranks[0]->stages();
+             auto& a=*ranks[0]->host;
++            if(env("STRATA_ROUND_TRACE",0))fprintf(stderr,"round %d fields %d\n",a.count,ranks[0]->hints.count);
+             for(auto& r:ranks){
+                 auto& b=*r->host;
+                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&

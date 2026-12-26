@@ -50,3 +50,13 @@
 !/q9-fa/micro.cpp
 !/q9-fa/check.py
 !/q9-fa/results.json
+!/muse-128k/
+!/muse-128k/01-darwin.patch
+!/muse-128k/02-prefill.patch
+!/muse-128k/03-product.patch
+!/muse-128k/04-fields.patch
+!/muse-128k/LICENSE
+!/muse-128k/README.md
+!/muse-128k/checks.csv
+!/muse-128k/results.csv
+!/muse-128k/task.py

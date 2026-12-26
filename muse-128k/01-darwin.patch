@@ -1,0 +1,147 @@
+--- a/engine/src/glimmer15/glimmer/target/target_engine.cu
++++ b/engine/src/glimmer15/glimmer/target/target_engine.cu
+@@ -35,7 +35,7 @@
+        (c.chunk!=256 && c.chunk!=512 && c.chunk!=1024) ||
+        !w.z.amax || !w.z.sum || !w.z.a || !w.z.scale)
+         throw std::invalid_argument("target configuration");
+-    init_attention();
++    if(!w.split8)init_attention(); // attention8 uses separate kernels.
+ }
+ // SUM and the residual update are complete on every rank. Replace the
+ // following RMSNorm and its quantized input locally, before copying taps.
+--- a/engine/src/glimmer15/glimmer/kernels/gguf.cu
++++ b/engine/src/glimmer15/glimmer/kernels/gguf.cu
+@@ -893,6 +893,7 @@
+         Codes<T> c;c.load(at,l);
+         Header<T> h;h.load(at,r,t/2);
+         float2 f=Header<T>::factors(at,r);
++        #pragma unroll
+         for(int s=0;s<8;s++){
+             uint2 q=c.step(s,lut,h.delta(s));
+             float a=kind(T)==floats?h.factor(s):f.x*h.weight(s,t/2),b=terms(T)==2?f.y*h.offset(s):0.f;
+--- a/engine/src/glimmer15/runner/glimmer_runner.cu
++++ b/engine/src/glimmer15/runner/glimmer_runner.cu
+@@ -58,7 +58,10 @@
+     #pragma unroll
+     for(int j=0;j<13;++j){
+         int col=j*512+threadIdx.x;
+-        if(w.l.ggml==30)v[j]=reinterpret_cast<const B*>(w.codes)[token*H+col];
++        if(w.l.ggml==30){
++            auto codes = w.meta ? reinterpret_cast<const B* const*>(w.codes)[token/4096] : reinterpret_cast<const B*>(w.codes);
++            v[j]=codes[(w.meta?token%4096:token)*H+col];
++        }
+         else{
+             auto h=w.meta[w.l.param(token,col)];
+             int q=(w.codes[w.l.code(token,col)]>>((col&1)*4))&15;
+@@ -167,11 +170,15 @@
+ #ifdef GLIMMER_GGUF
+     std::unique_ptr<gguf::Compute> native;
+ #endif
+-    void *pinned=nullptr;
++    vector<void*> pinned;
+     size_t bytes=0;
+     template<class T> T *alloc(size_t n,const T *src=nullptr){
+         T *q=nullptr;CU(cudaMalloc(&q,n*sizeof(T)));ptr.push_back(q);
+-        if(src)CU(cudaMemcpy(q,src,n*sizeof(T),cudaMemcpyHostToDevice));
++        if(src){
++            constexpr size_t step=(16u<<20)/sizeof(T);
++            for(size_t i=0;i<n;i+=step)
++                CU(cudaMemcpy(q+i,src+i,std::min(step,n-i)*sizeof(T),cudaMemcpyHostToDevice));
++        }
+         bytes+=n*sizeof(T);return q;
+     }
+     B *tensor(const Weights& w,string key){
+@@ -187,6 +194,7 @@
+             // TP4 down projections split 19968 at 4992, midway through a block.
+             // Retain both boundary blocks and address only the local columns.
+             if(w.ggml==30){
++                if(k==w.k && col==0)return {layout,alloc<uint8_t>(size_t(n)*k*2,w.codes+size_t(row)*w.k*2),nullptr};
+                 auto dst=alloc<uint8_t>(size_t(n)*k*2);
+                 CU(cudaMemcpy2D(dst,k*2,w.codes+(size_t(row)*w.k+col)*2,w.k*2,k*2,n,cudaMemcpyHostToDevice));
+                 return {layout,dst,nullptr};
+@@ -214,14 +222,23 @@
+     l::Weight weight(Matrix w){return weight(w,{0,w.n,0,w.k});}
+     l::Weight embed(Matrix a){
+         if(a.ggml!=30||env("GLIMMER_GPU_EMBED",0))return weight(a);
+-        size_t size=size_t(a.n)*a.k*2;
+-        CU(cudaHostAlloc(&pinned,size,cudaHostAllocMapped|cudaHostAllocPortable));
+-        std::memcpy(pinned,a.codes,size);
+-        uint8_t *device=nullptr;
+-        CU(cudaHostGetDevicePointer(&device,pinned,0));
+-        return {{a.n,a.k,0,30},device,nullptr};
++        vector<uint8_t*> pages;
++        for(int i=0;i<a.n;i+=4096){
++            size_t size=size_t(std::min(4096,a.n-i))*a.k*2;
++            void *host=nullptr;
++            CU(cudaHostAlloc(&host,size,cudaHostAllocDefault));
++            pinned.push_back(host);
++            std::memcpy(host,a.codes+size_t(i)*a.k*2,size);
++            uint8_t *device=nullptr;
++            CU(cudaHostGetDevicePointer(&device,host,0));
++            require(device!=nullptr,"no GPU mapping");
++            pages.push_back(device);
++        }
++        auto page_table=reinterpret_cast<uint8_t*>(alloc<uint8_t*>(pages.size(),pages.data()));
++        cerr<<"mapped embedding pages "<<pages.size()<<"\n";
++        return {{a.n,a.k,0,30},page_table,reinterpret_cast<const Params*>(page_table)};
+     }
+-    ~Arena(){for(auto p:ptr)cudaFree(p);if(pinned)cudaFreeHost(pinned);}
++    ~Arena(){for(auto p:ptr)cudaFree(p);for(auto p:pinned)cudaFreeHost(p);}
+ };
+ struct Mesh {
+     int nr,na;
+@@ -414,11 +431,14 @@
+         if(tiles||(!dr.matrices().empty()&&dr.matrices().at("fc").ggml))
+             mem.native=std::make_unique<gguf::Compute>(nullptr);
+ #endif
++        CU(cudaDeviceSynchronize()); cerr<<"tables ready\n";
+         embedding=mem.embed(wt.matrices().at("model.language_model.embed_tokens"));
+         if(tiles)cfg.fused=false;
+         head=mem.weight(wt.matrices().at("lm_head"),{id*(V/n),V/n,0,H});
++        cerr<<"head queued\n";CU(cudaDeviceSynchronize());cerr<<"head ready\n";
+         cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
+         for(int j=0;j<52;++j){
++            if(j%8==0)cerr<<"layer "<<j<<"\n";
+             string root="model.language_model.layers."+std::to_string(j)+".";
+             auto proj=[&](string p,int r,int rows,int col,int k){
+                 return mem.weight(wt.matrices().at(root+p+"_proj"),{r,rows,col,k});
+@@ -1352,6 +1372,9 @@
+         bool need_draft=(serve&&!no_draft)||std::any_of(tests.begin(),tests.end(),[](const Case& t){
+             return t.mode!="serial"&&!getenv("GLIMMER_TEACHER");
+         });
++#ifdef __APPLE__
++        CU(cudaSetDevice(0)); CU(cudaFree(nullptr));
++#endif
+         Weights wt(gguf_path.empty()?string(argv[1])+"/packed-int4":gguf_path,false);
+         Weights dr=need_draft?Weights(draft_path.empty()?string(argv[1])+"/packed-int4-assistant":draft_path,true):Weights{};
+         if(!gguf_path.empty())for(auto& t:tests)t.precision="a16";
+--- a/engine/src/glimmer15/glimmer/tp/tp_collectives.cu
++++ b/engine/src/glimmer15/glimmer/tp/tp_collectives.cu
+@@ -9,6 +9,7 @@
+ #include <signal.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
++#include <crt_externs.h>
+ namespace glimmer::comm {
+ constexpr int capacity=128*6656, vecs=capacity/4, small=120;
+ constexpr int bank_size=4*vecs+4*small;
+@@ -30,7 +31,7 @@
+     char* argv[6]={a[0].data()};
+     for(int r=0;r<int(ids.size());r++){a[r+1]=std::to_string(ids[r]);argv[r+1]=a[r+1].data();}
+     pid_t p;
+-    if(posix_spawn(&p,argv[0],nullptr,nullptr,argv,environ))return false;
++    if(posix_spawn(&p,argv[0],nullptr,nullptr,argv,*_NSGetEnviron()))return false;
+     auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+     while(std::chrono::steady_clock::now()<until){
+         int status=0;
+--- a/engine/src/glimmer15/glimmer/kernels/norm_internal.cuh
++++ b/engine/src/glimmer15/glimmer/kernels/norm_internal.cuh
+@@ -22,7 +22,7 @@
+ // Each warp owns congruent 32-element slices. Combine partials in SMEM
+ // before a single store per 256 columns, including TP half-groups.
+ template<int N>
+-__device__ inline void emit(B (&x)[N],int width,B *out,Quant z,bool external=false) {
++__device__ __forceinline__ void emit(B (&x)[N],int width,B *out,Quant z,bool external=false) {
+     int i=threadIdx.x,r=blockIdx.x;
+     float a=0;
+     #pragma unroll

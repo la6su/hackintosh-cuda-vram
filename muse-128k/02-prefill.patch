@@ -1,0 +1,131 @@
+--- a/runner/glimmer_runner.cu
++++ b/runner/glimmer_runner.cu
+@@ -989,6 +989,8 @@
+     vector<uint16_t> previous_image;
+     void run(const Case& test,Options* options=nullptr){
+         bool resident=options!=nullptr;
++        bool discard=resident&&!options->reuse&&env("STRATA_NO_SNAPSHOT",0)&&!options->image_rows;
++        if(discard){previous.clear();previous_image.clear();}
+         const bool drafts=ranks[0]->cache!=nullptr;
+         bool sampling=resident&&options->temperature>0;
+         const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
+@@ -1026,7 +1028,7 @@
+                 &&env("GLIMMER_PP_PAD",1)?128-last:0;
+         int tail=last==batch||pad?0:(last-1)/16;
+         last-=16*tail;
+-        int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
++        int early=((!resident||discard)&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
+         auto input=test.ids;
+         if(pad)input.resize(input.size()+pad,200018);
+         if(directed)input.resize(input.size()+16,200018);
+@@ -1104,27 +1106,29 @@
+         if(mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
+         // All supported widths divide the draft window. Copy each
+         // complete window before the next chunk can wrap over it.
++        double wait_s=0,copy_s=0,cap_s=0,replay_s=0; int waits=0;
++        auto wait_gpu=[&]{double t=now();sync();wait_s+=now()-t;++waits;};
+         int saved=cached;
+         auto snapshot=[&](int end){
+             // Synchronize all ranks before any blocking host copy.
+-            sync();
+-            each([&](Rank& r){r.transfer(saved,end,false);});
++            wait_gpu();
++            double t0=now(); each([&](Rank& r){r.transfer(saved,end,false);}); copy_s+=now()-t0;
+             saved=end;
+         };
+         for(int i=0;i<chunks+tail;i++){
+             int need=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
+             if(grow&&need>reach){
+                 reach=level(need);
+-                sync();
+-                each([&](Rank& r){capture_prompt(r,i);});
++                wait_gpu();
++                double t0=now(); each([&](Rank& r){capture_prompt(r,i);}); cap_s+=now()-t0;
+             }
+-            each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
+-            capture_taps();
++            double start_replay=now(); each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
++            replay_s+=now()-start_replay; capture_taps();
+             int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
+-            if(resident&&end-saved==d::W)snapshot(end);
+-            if(i==0||i%8==7){sync();if(!i)mesh.verify();}
++            if(resident&&!discard&&end-saved==d::W)snapshot(end);
++            if(i==0||i%8==7){wait_gpu();if(!i)mesh.verify();}
+         }
+-        sync();
++        wait_gpu();
+         if(grow)each([&](Rank& r){
+             r.cfg.bucket=live;
+             r.engine=std::make_unique<t::Engine>(r.cfg,r.w,r);
+@@ -1140,14 +1144,15 @@
+             if(r.profiling){r.sync();r.stages();r.clear_trace();}
+             r.profiling=false;
+         });
+-        sync();
++        wait_gpu();
+         capture_taps();
+         if(mesh.nr>1)cerr<<"prefill complete\n";
+-        if(resident){
++        if(resident&&!discard){
+             snapshot(p);
+             previous=test.ids;
+             previous_image=std::move(options->image);
+         }
++        cerr<<"pp wall="<<now()-begin<<" sync="<<wait_s<<" waits="<<waits<<" copy="<<copy_s<<" capture="<<cap_s<<" replay="<<replay_s<<" early="<<early<<"\n";
+         int first=ranks[0]->anchor();
+         each([&](Rank& r){require(r.anchor()==first,"TP anchor disagreement");});
+         mesh.verify();
+--- a/glimmer/kernels/attn_int8.cu
++++ b/glimmer/kernels/attn_int8.cu
+@@ -172,6 +172,16 @@
+ // product of probability and value scale of the query. Warps without queries
+ // only help to expand 4-bit blocks.
+ constexpr int tile=64,crowd=8;
++// Stage is 16-byte aligned; the K and V arrays and each lane offset
++// are multiples of 16. Force wide loads even with byte-typed storage.
++static_assert(sizeof(KVBlock)%16==0 && offsetof(KVBlock,v)%16==0 && offsetof(KVBlock,k)%16==0);
++D uint4 wide_load(const signed char* p){
++    uint4 v;
++    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3},[%4];"
++        :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w)
++        :"r"(U(__cvta_generic_to_shared(p))):"memory");
++    return v;
++}
+ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Attention a,int rows,const Query* q,Mean* out,int stride){
+     using Block=std::conditional_t<Packed,KVPacked,KVBlock>;
+     __shared__ __align__(16) KVBlock stage[Packed?1:2][2];
+@@ -256,8 +266,8 @@
+         for(int o=0;o<8;o++){
+             auto& b=stage[k][o/4];
+             int key=o%4*8;
+-            uint4 x=*reinterpret_cast<const uint4*>(b.k[key]+even);
+-            uint4 y=*reinterpret_cast<const uint4*>(b.k[key]+odd);
++            uint4 x=wide_load(b.k[key]+even);
++            uint4 y=wide_load(b.k[key]+odd);
+             int d[4];
+             imma(d,query[0],x.x,x.y,true);imma(d,query[1],x.z,x.w,false);
+             imma(d,query[2],y.x,y.y,false);imma(d,query[3],y.z,y.w,false);
+@@ -318,8 +328,8 @@
+             }
+         #pragma unroll
+         for(int j=0;j<16;j+=2){
+-            auto x=*reinterpret_cast<const uint4*>(stage[k][0].v+l*16+256*j);
+-            auto y=*reinterpret_cast<const uint4*>(stage[k][1].v+l*16+256*j);
++            auto x=wide_load(stage[k][0].v+l*16+256*j);
++            auto y=wide_load(stage[k][1].v+l*16+256*j);
+             int d[2][4];
+             imma_u8(d[0],p[0],x.x,x.y,true);imma_u8(d[1],p[0],x.z,x.w,true);
+             imma_u8(d[0],p[1],y.x,y.y,false);imma_u8(d[1],p[1],y.z,y.w,false);
+--- a/glimmer/kernels/gguf.cu
++++ b/glimmer/kernels/gguf.cu
+@@ -616,8 +616,8 @@
+     static constexpr int tiles=8,panels=8,X=2,Y=4,warps=panels/X*tiles/Y,each=tiles/warps;
+     static constexpr int planes=kind(T)==digits?2:1;
+     static constexpr bool minimum=terms(T)==2&&kind(T)!=floats;
+-    // The largest codebooks stay in global memory.
+-    static constexpr bool table=table_bytes(T)>0&&table_bytes(T)<=4352;
++    // Stage IQ1 tables in the block as well.
++    static constexpr bool table=table_bytes(T)>0&&table_bytes(T)<=8320;
+     uint2 code[tiles][8][planes][32];
+     int2 weight[tiles][8][4];   // per step and row pair
+     int2 half[kind(T)==halves?tiles:1][8][4]; // the same for columns 16-31

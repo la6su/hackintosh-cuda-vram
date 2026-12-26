@@ -2,6 +2,8 @@
 
 Experimental patch for a 16 GiB RTX 4060 Ti with an 8 GiB BAR1 aperture. The readback test verified 15 GiB across simultaneous allocations. **A long inference run ended in a system restart.** See [results and limitations](RESULTS.md) before running any GPU tests.
 
+[**Muse Glimmer 1.5 · Strata + DFlash-2 на 128К**](muse-128k/README.md) — 142,5 → 203,8 ток/с при извлечении полей из синтетического журнала. Четыре патча, методика и ограничения.
+
 [**Flash Attention 256 на NVK · Qwen 9B, RTX 4060 Ti**](q9-fa/README.md) — на 32К время до первого токена на Intel Mac сократилось с 27,24 до 16,01 с. Ubuntu с FA показала 11,75 с. [Сборка, тесты и откат](q9-fa/BUILD.md).
 
 [Предыдущая серия с выключенным FA](q9-ada/README.md) описывает базовую сборку MMQ и оптимизацию проекций для Ada.
